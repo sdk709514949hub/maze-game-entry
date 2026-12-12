@@ -1,0 +1,918 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Emberwick — a lantern-fox maze</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #10142e; }
+  #game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: pointer; }
+  #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="Emberwick: guide a lantern fox through a hedge maze, collect three ember orbs, fill in the garden map and escape through the gate"></canvas>
+<p id="status" role="status" aria-live="polite"></p>
+<script type="module">
+'use strict';
+/* Emberwick — an original maze game. Static files only, no network, no libraries.
+   A lantern fox explores a procedurally grown hedge maze by lantern light.
+   Collect 3 ember orbs to unseal the exit gate, dodge the wandering wisps
+   (a touch costs +5 seconds), and escape — every run is timed and every
+   step counted. The garden map fills in as you explore (Tab for the big map).
+   Keyboard: WASD / arrows, Shift sprint, P pause, R restart, M mute.
+   Mouse: click a corridor and the fox pathfinds there (BFS).
+   ?seed=N fixes the maze. ?shot=start|play|map|end (with &seed=N) stages
+   that scene by actually walking the fox through the real rules, paints it
+   and sets window.__shotReady. window.MAKEFUN_SHOT does the same when the
+   page is loaded without a query string. */
+const FIELD = { width: 1280, height: 720 };
+const STEP = 1 / 60;
+const FONT = 'system-ui, -apple-system, "Segoe UI", sans-serif';
+const AREA = { x: 34, y: 102, w: 822, h: 584 };        // main maze view
+const PANEL = { x: 874, y: 102, w: 372, h: 584 };      // right rail (map etc.)
+const ORB_COLORS = ['#ffd23f', '#4dd8e6', '#ff7fb0'];
+const ORB_NAMES = ['Amber', 'Tide', 'Rose'];
+const DIRS = [
+  { dx: 0, dy: -1, wall: 0, opp: 2 },
+  { dx: 1, dy: 0, wall: 1, opp: 3 },
+  { dx: 0, dy: 1, wall: 2, opp: 0 },
+  { dx: -1, dy: 0, wall: 3, opp: 1 },
+];
+const SCREEN = { TITLE: 0, PLAY: 1, PAUSED: 2, WIN: 3 };
+
+/* Seeded RNG (mulberry32) so mazes and staged shots are deterministic. */
+function createRandom(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+function hash2(x, y, s) { let h = (x * 374761393 + y * 668265263 + s * 974634211) | 0; h = Math.imul(h ^ (h >>> 13), 1274126177); return ((h ^ (h >>> 16)) >>> 0) / 4294967296; }
+
+/* ---------------- maze generation: recursive backtracker + light braid --- */
+function generateMaze(cols, rows, rand) {
+  const cells = [];
+  for (let y = 0; y < rows; y++) for (let x = 0; x < cols; x++)
+    cells.push({ x, y, walls: [true, true, true, true], seen: false });
+  const at = (x, y) => (x < 0 || y < 0 || x >= cols || y >= rows) ? null : cells[y * cols + x];
+  const stack = [cells[0]]; cells[0].seen = true;
+  while (stack.length) {
+    const cur = stack[stack.length - 1];
+    const opts = DIRS.map((d, i) => ({ d, i, n: at(cur.x + d.dx, cur.y + d.dy) })).filter(o => o.n && !o.n.seen);
+    if (!opts.length) { stack.pop(); continue; }
+    const o = opts[Math.floor(rand() * opts.length)];
+    cur.walls[o.i] = false; o.n.walls[o.d.opp] = false; o.n.seen = true; stack.push(o.n);
+  }
+  // Braid: knock through a few extra walls so there are loops to outwit wisps.
+  for (const c of cells) {
+    if (rand() < 0.09) {
+      const closed = DIRS.map((d, i) => ({ d, i, n: at(c.x + d.dx, c.y + d.dy) })).filter(o => o.n && c.walls[o.i]);
+      if (closed.length) { const o = closed[Math.floor(rand() * closed.length)]; c.walls[o.i] = false; o.n.walls[o.d.opp] = false; }
+    }
+  }
+  return { cols, rows, cells, at };
+}
+function neighbors(maze, c) {
+  const out = [];
+  DIRS.forEach((d, i) => { if (!c.walls[i]) { const n = maze.at(c.x + d.dx, c.y + d.dy); if (n) out.push(n); } });
+  return out;
+}
+/* BFS shortest path (list of cells, excluding start, including goal) + distances. */
+function bfs(maze, from) {
+  const dist = new Map([[from, 0]]), prev = new Map(), q = [from];
+  while (q.length) {
+    const c = q.shift();
+    for (const n of neighbors(maze, c)) if (!dist.has(n)) { dist.set(n, dist.get(c) + 1); prev.set(n, c); q.push(n); }
+  }
+  return { dist, prev };
+}
+function pathTo(maze, from, to) {
+  if (from === to) return [];
+  const { prev } = bfs(maze, from);
+  if (!prev.has(to)) return [];
+  const path = []; let c = to;
+  while (c !== from) { path.unshift(c); c = prev.get(c); }
+  return path;
+}
+
+/* ---------------- world state + rules (no drawing) ------------------------ */
+function levelSize(level) {
+  return { cols: Math.min(21 + (level - 1) * 2, 33), rows: Math.min(15 + (level - 1) * 2, 23) };
+}
+function createLevel(seed, level, totalScore) {
+  const rand = createRandom(seed * 100003 + level * 7919);
+  const { cols, rows } = levelSize(level);
+  const maze = generateMaze(cols, rows, rand);
+  const start = maze.at(0, rows - 1);
+  const { dist } = bfs(maze, start);
+  // Exit: the farthest cell from the start — the way out is worth finding.
+  let exit = start, bestD = -1;
+  for (const c of maze.cells) { const d = dist.get(c) || 0; if (d > bestD) { bestD = d; exit = c; } }
+  // Orbs: far-apart dead ends, so the fox must really explore.
+  const deadEnds = maze.cells.filter(c => c !== start && c !== exit && neighbors(maze, c).length === 1)
+    .sort((a, b) => (dist.get(b) || 0) - (dist.get(a) || 0));
+  const orbs = [];
+  for (const c of deadEnds) {
+    if (orbs.length >= 3) break;
+    if (orbs.every(o => Math.abs(o.cell.x - c.x) + Math.abs(o.cell.y - c.y) >= Math.floor(cols / 3)))
+      orbs.push({ cell: c, taken: false, color: ORB_COLORS[orbs.length], name: ORB_NAMES[orbs.length] });
+  }
+  while (orbs.length < 3) { // fallback: farthest remaining cells
+    const c = maze.cells.filter(k => k !== start && k !== exit && !orbs.some(o => o.cell === k))
+      .sort((a, b) => (dist.get(b) || 0) - (dist.get(a) || 0))[0];
+    orbs.push({ cell: c, taken: false, color: ORB_COLORS[orbs.length], name: ORB_NAMES[orbs.length] });
+  }
+  const wispCount = Math.min(2 + level, 5);
+  const wisps = [];
+  for (let i = 0; i < wispCount; i++) {
+    let c = start, guard = 0;
+    while ((dist.get(c) || 0) < 9 && guard++ < 200) c = maze.cells[Math.floor(rand() * maze.cells.length)];
+    wisps.push({ cx: c.x, cy: c.y, x: c.x + 0.5, y: c.y + 0.5, target: null, prev: null, speed: 2.1 + rand() * 0.7, phase: rand() * 6.28 });
+  }
+  const state = {
+    seed, level, maze, start, exit, orbs, wisps, rand,
+    player: { cx: start.x, cy: start.y, x: start.x + 0.5, y: start.y + 0.5, target: null, path: [], face: 1, moving: false, trot: 0 },
+    visited: new Set(), time: 0, steps: 0, penalties: 0, totalScore,
+    invuln: 0, toast: '', toastUntil: 0, now: 0, particles: [], bigMap: false,
+    winStats: null, muted: false, hoverCell: null,
+  };
+  reveal(state);
+  return state;
+}
+function reveal(state) {
+  const p = state.player;
+  for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+    if (Math.hypot(dx, dy) > 2.35) continue;
+    const c = state.maze.at(p.cx + dx, p.cy + dy);
+    if (c) state.visited.add(c.y * state.maze.cols + c.x);
+  }
+}
+function exploredPct(state) { return Math.round(100 * state.visited.size / state.maze.cells.length); }
+function orbsHeld(state) { return state.orbs.filter(o => o.taken).length; }
+function say(state, msg) { state.toast = msg; state.toastUntil = state.now + 2.6; }
+function burst(state, x, y, color, n = 16) {
+  for (let i = 0; i < n; i++) {
+    const a = state.rand() * Math.PI * 2, v = 0.8 + state.rand() * 2.2;
+    state.particles.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 0.6, life: 0.7 + state.rand() * 0.5, t: 0, color, r: 2 + state.rand() * 3 });
+  }
+}
+/* Tiny WebAudio bleeps; only after a user gesture, silent when unavailable. */
+let audioCtx = null, audioArmed = false;
+function blip(freq, dur = 0.12, type = 'sine', vol = 0.05) {
+  if (!audioArmed) return;
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.type = type; o.frequency.value = freq; g.gain.value = vol;
+    o.connect(g); g.connect(audioCtx.destination);
+    o.start(); g.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + dur); o.stop(audioCtx.currentTime + dur + 0.02);
+  } catch { /* no audio: stay silent */ }
+}
+function chime(state, notes) { if (!state.muted) notes.forEach((f, i) => setTimeout(() => blip(f, 0.16, 'triangle', 0.06), i * 90)); }
+
+function arriveCell(state, cell) {
+  const p = state.player;
+  p.cx = cell.x; p.cy = cell.y; state.steps++; reveal(state);
+  for (const orb of state.orbs) {
+    if (!orb.taken && orb.cell === cell) {
+      orb.taken = true; burst(state, cell.x + 0.5, cell.y + 0.5, orb.color, 22);
+      const held = orbsHeld(state);
+      say(state, held >= 3 ? 'All 3 ember orbs — the gate is unsealed!' : `${orb.name} orb gathered (${held}/3)`);
+      chime(state, held >= 3 ? [659, 784, 988, 1319] : [784, 1175]);
+    }
+  }
+  if (cell === state.exit) {
+    if (orbsHeld(state) >= 3) { winLevel(state); }
+    else { say(state, `The gate is sealed — ${3 - orbsHeld(state)} orb(s) still missing`); if (!state.muted) blip(220, 0.18, 'square', 0.03); }
+  }
+}
+function levelScore(state) {
+  return Math.max(100, 1000 + orbsHeld(state) * 250 + exploredPct(state) * 2
+    - Math.floor(state.time) * 3 - state.steps - state.penalties * 40);
+}
+function winLevel(state) {
+  const score = levelScore(state);
+  state.totalScore += score;
+  state.winStats = { time: state.time, steps: state.steps, score, explored: exploredPct(state), penalties: state.penalties };
+  burst(state, state.exit.x + 0.5, state.exit.y + 0.5, '#ffd23f', 42);
+  chime(state, [523, 659, 784, 1047, 1319]);
+}
+/* Advance the simulation dt seconds. dir = held keyboard direction or null. */
+function stepWorld(state, dt, dir, sprint) {
+  state.now += dt;
+  const p = state.player;
+  state.invuln = Math.max(0, state.invuln - dt);
+  for (const pt of state.particles) { pt.t += dt; pt.x += pt.vx * dt; pt.y += pt.vy * dt; pt.vy += 2.4 * dt; }
+  state.particles = state.particles.filter(pt => pt.t < pt.life);
+  if (state.winStats) return;
+  if (!state.bigMap) state.time += dt; // studying the big map pauses the clock
+
+  // Player: smooth cell-to-cell movement; keyboard steering or click path.
+  if (!p.target) {
+    let next = null;
+    if (p.path.length) next = p.path.shift();
+    else if (dir) {
+      const cur = state.maze.at(p.cx, p.cy);
+      const d = DIRS.find(k => k.dx === dir.dx && k.dy === dir.dy);
+      if (d && !cur.walls[d.wall]) next = state.maze.at(p.cx + d.dx, p.cy + d.dy);
+    }
+    if (next) { p.target = next; if (next.x !== p.cx) p.face = next.x > p.cx ? 1 : -1; }
+  }
+  p.moving = !!p.target;
+  if (p.target) {
+    const speed = sprint ? 10.5 : 6.5;
+    const tx = p.target.x + 0.5, ty = p.target.y + 0.5;
+    const dx = tx - p.x, dy = ty - p.y, d = Math.hypot(dx, dy), move = speed * dt;
+    p.trot += dt * (sprint ? 16 : 11);
+    if (d <= move) { p.x = tx; p.y = ty; const cell = p.target; p.target = null; arriveCell(state, cell); }
+    else { p.x += dx / d * move; p.y += dy / d * move; }
+  }
+  // Wisps wander the corridors; a touch costs time, never a life.
+  for (const w of state.wisps) {
+    if (!w.target) {
+      const cur = state.maze.at(w.cx, w.cy);
+      let opts = neighbors(state.maze, cur).filter(n => n !== w.prev);
+      if (!opts.length) opts = neighbors(state.maze, cur);
+      w.target = opts[Math.floor(state.rand() * opts.length)] || cur;
+    }
+    const tx = w.target.x + 0.5, ty = w.target.y + 0.5;
+    const dx = tx - w.x, dy = ty - w.y, d = Math.hypot(dx, dy), move = w.speed * dt;
+    if (d <= move) { w.x = tx; w.y = ty; w.prev = state.maze.at(w.cx, w.cy); w.cx = w.target.x; w.cy = w.target.y; w.target = null; }
+    else { w.x += dx / d * move; w.y += dy / d * move; }
+    if (state.invuln <= 0 && Math.hypot(w.x - p.x, w.y - p.y) < 0.45) {
+      state.time += 5; state.penalties++; state.invuln = 2.2;
+      burst(state, p.x, p.y, '#b18cff', 20);
+      say(state, 'A wisp singed your lantern — +5 seconds!');
+      if (!state.muted) blip(196, 0.25, 'sawtooth', 0.04);
+      // The wisp darts away so it cannot chain-hit.
+      const far = state.maze.cells.filter(c => Math.abs(c.x - p.cx) + Math.abs(c.y - p.cy) > 8);
+      const c = far[Math.floor(state.rand() * far.length)] || state.start;
+      w.cx = c.x; w.cy = c.y; w.x = c.x + 0.5; w.y = c.y + 0.5; w.target = null; w.prev = null;
+    }
+  }
+}
+/* Send the fox along a BFS path (mouse click + staged shots share this). */
+function walkTo(state, cell) {
+  const p = state.player;
+  const from = p.target || state.maze.at(p.cx, p.cy);
+  p.path = pathTo(state.maze, from, cell);
+  return p.path.length;
+}
+
+/* ---------------- rendering: one canvas, 1280x720 logical ---------------- */
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
+function fitCanvas() {
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = FIELD.width * dpr; canvas.height = FIELD.height * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+function rr(x, y, w, h, r) { ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath(); }
+function text(str, x, y, size, color, align = 'left', weight = '700') {
+  ctx.font = `${weight} ${size}px ${FONT}`; ctx.fillStyle = color; ctx.textAlign = align; ctx.textBaseline = 'middle'; ctx.fillText(str, x, y);
+}
+function fmtTime(t) {
+  const m = Math.floor(t / 60), s = t - m * 60;
+  return `${m}:${s < 10 ? '0' : ''}${s.toFixed(1)}`;
+}
+function mazeGeom(state) {
+  const { cols, rows } = state.maze;
+  const cell = Math.min(AREA.w / cols, AREA.h / rows);
+  return { cell, x0: AREA.x + (AREA.w - cols * cell) / 2, y0: AREA.y + (AREA.h - rows * cell) / 2, w: cols * cell, h: rows * cell };
+}
+const fireflies = Array.from({ length: 46 }, (_, i) => ({ x: hash2(i, 3, 7) * 1280, y: hash2(i, 9, 7) * 720, p: hash2(i, 5, 7) * 6.28 }));
+
+function drawBackground(state) {
+  const g = ctx.createLinearGradient(0, 0, 0, 720);
+  g.addColorStop(0, '#171c3d'); g.addColorStop(0.55, '#1d2447'); g.addColorStop(1, '#2a1e44');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, 1280, 720);
+  // moon + stars
+  ctx.fillStyle = 'rgba(255,244,200,0.16)'; ctx.beginPath(); ctx.arc(1206, 44, 34, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#fdf3c8'; ctx.beginPath(); ctx.arc(1206, 44, 21, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#171c3d'; ctx.beginPath(); ctx.arc(1216, 38, 17, 0, Math.PI * 2); ctx.fill();
+  for (let i = 0; i < 70; i++) {
+    const x = hash2(i, 1, 3) * 1280, y = hash2(i, 2, 3) * 96;
+    ctx.fillStyle = `rgba(255,255,255,${0.25 + 0.55 * hash2(i, 4, 3)})`;
+    ctx.beginPath(); ctx.arc(x, y, hash2(i, 6, 3) * 1.4 + 0.4, 0, Math.PI * 2); ctx.fill();
+  }
+  for (const f of fireflies) {
+    const tw = 0.35 + 0.65 * Math.abs(Math.sin(state.now * 0.9 + f.p));
+    ctx.fillStyle = `rgba(255,224,130,${0.5 * tw})`;
+    ctx.beginPath(); ctx.arc(f.x + Math.sin(state.now * 0.4 + f.p) * 8, f.y + Math.cos(state.now * 0.3 + f.p) * 6, 1.8, 0, Math.PI * 2); ctx.fill();
+  }
+}
+function drawMaze(state, geom, fogScale) {
+  const { maze } = state, { cell, x0, y0 } = geom;
+  // garden floor
+  ctx.save();
+  ctx.shadowColor = 'rgba(0,0,0,0.55)'; ctx.shadowBlur = 26; ctx.shadowOffsetY = 8;
+  const fg = ctx.createLinearGradient(x0, y0, x0, y0 + geom.h);
+  fg.addColorStop(0, '#274a3c'); fg.addColorStop(1, '#1c3a34');
+  ctx.fillStyle = fg; rr(x0 - 8, y0 - 8, geom.w + 16, geom.h + 16, 16); ctx.fill();
+  ctx.restore();
+  for (const c of maze.cells) {
+    const px = x0 + c.x * cell, py = y0 + c.y * cell;
+    const seen = state.visited.has(c.y * maze.cols + c.x);
+    ctx.fillStyle = (c.x + c.y) % 2 ? 'rgba(255,255,255,0.045)' : 'rgba(0,0,0,0.10)';
+    ctx.fillRect(px, py, cell, cell);
+    if (seen) { ctx.fillStyle = 'rgba(255,214,120,0.10)'; ctx.fillRect(px, py, cell, cell); }
+    // path stones + tiny flowers on explored ground
+    const h = hash2(c.x, c.y, state.seed + state.level);
+    if (h < 0.30) { ctx.fillStyle = 'rgba(210,225,205,0.20)'; ctx.beginPath(); ctx.ellipse(px + cell * (0.3 + h), py + cell * 0.62, cell * 0.16, cell * 0.09, 0.4, 0, Math.PI * 2); ctx.fill(); }
+    if (h > 0.86) { ctx.fillStyle = ['#ff9ec4', '#ffd23f', '#c9a7ff'][Math.floor(h * 30) % 3]; ctx.beginPath(); ctx.arc(px + cell * 0.24, py + cell * 0.26, 2.2, 0, Math.PI * 2); ctx.fill(); }
+  }
+  // start burrow
+  const sx = x0 + (state.start.x + 0.5) * cell, sy = y0 + (state.start.y + 0.5) * cell;
+  ctx.fillStyle = '#12302a'; ctx.beginPath(); ctx.ellipse(sx, sy + cell * 0.12, cell * 0.34, cell * 0.24, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#8a6238'; ctx.lineWidth = 3; ctx.beginPath(); ctx.ellipse(sx, sy + cell * 0.12, cell * 0.34, cell * 0.24, 0, Math.PI, 0); ctx.stroke();
+  drawGate(state, geom);
+  for (const orb of state.orbs) if (!orb.taken) drawOrb(state, geom, orb);
+  // hedge walls: thick rounded strokes with a lit top edge
+  const lw = Math.max(5, cell * 0.24);
+  ctx.lineCap = 'round';
+  for (const pass of [0, 1]) {
+    ctx.strokeStyle = pass === 0 ? '#173f2e' : '#2e7a52';
+    ctx.lineWidth = pass === 0 ? lw : lw * 0.52;
+    const off = pass === 0 ? 0 : -lw * 0.18;
+    ctx.beginPath();
+    for (const c of maze.cells) {
+      const px = x0 + c.x * cell, py = y0 + c.y * cell;
+      if (c.walls[0]) { ctx.moveTo(px, py + off); ctx.lineTo(px + cell, py + off); }
+      if (c.walls[3]) { ctx.moveTo(px + off, py); ctx.lineTo(px + off, py + cell); }
+      if (c.y === maze.rows - 1 && c.walls[2]) { ctx.moveTo(px, py + cell + off); ctx.lineTo(px + cell, py + cell + off); }
+      if (c.x === maze.cols - 1 && c.walls[1]) { ctx.moveTo(px + cell + off, py); ctx.lineTo(px + cell + off, py + cell); }
+    }
+    ctx.stroke();
+  }
+  // berries glinting in the hedges
+  for (const c of maze.cells) {
+    const h = hash2(c.x * 3, c.y * 5, 11);
+    if (h > 0.90 && c.walls[0]) {
+      ctx.fillStyle = '#ff5d73';
+      ctx.beginPath(); ctx.arc(x0 + (c.x + 0.3 + h * 0.4) * cell, y0 + c.y * cell - 2, 2.4, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+  for (const w of state.wisps) drawWisp(state, geom, w);
+  drawFox(state, geom);
+  // particles (cell coords -> pixels)
+  for (const pt of state.particles) {
+    ctx.globalAlpha = Math.max(0, 1 - pt.t / pt.life);
+    ctx.fillStyle = pt.color;
+    ctx.beginPath(); ctx.arc(x0 + pt.x * cell, y0 + pt.y * cell, pt.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  // lantern fog: the maze is there, but night closes in beyond the light
+  if (fogScale > 0) {
+    const p = state.player;
+    const cx = x0 + p.x * cell, cy = y0 + p.y * cell;
+    const flicker = 1 + Math.sin(state.now * 7) * 0.02;
+    const R = cell * 6.4 * flicker;
+    const fog = ctx.createRadialGradient(cx, cy, cell * 1.1, cx, cy, R);
+    fog.addColorStop(0, 'rgba(10,12,34,0)');
+    fog.addColorStop(0.45, `rgba(10,12,34,${0.20 * fogScale})`);
+    fog.addColorStop(1, `rgba(8,10,30,${0.60 * fogScale})`);
+    ctx.fillStyle = fog; rr(x0 - 8, y0 - 8, geom.w + 16, geom.h + 16, 16); ctx.fill();
+    // warm lantern pool
+    const warm = ctx.createRadialGradient(cx, cy, 0, cx, cy, cell * 3.4);
+    warm.addColorStop(0, 'rgba(255,190,90,0.30)'); warm.addColorStop(1, 'rgba(255,190,90,0)');
+    ctx.fillStyle = warm; ctx.beginPath(); ctx.arc(cx, cy, cell * 3.4, 0, Math.PI * 2); ctx.fill();
+  }
+  // the way out is marked: a beacon of light over the gate, seen from anywhere
+  const ex = x0 + (state.exit.x + 0.5) * cell, ey = y0 + (state.exit.y + 0.5) * cell;
+  const pulse = 0.6 + 0.4 * Math.sin(state.now * 2.6);
+  const beam = ctx.createLinearGradient(0, ey - cell * 3.2, 0, ey);
+  beam.addColorStop(0, 'rgba(255,210,63,0)'); beam.addColorStop(1, `rgba(255,210,63,${0.34 * pulse})`);
+  ctx.fillStyle = beam;
+  ctx.beginPath(); ctx.moveTo(ex - cell * 0.16, ey); ctx.lineTo(ex - cell * 0.05, ey - cell * 3.2); ctx.lineTo(ex + cell * 0.05, ey - cell * 3.2); ctx.lineTo(ex + cell * 0.16, ey); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = `rgba(255,225,140,${0.75 * pulse})`;
+  ctx.beginPath(); ctx.arc(ex, ey - cell * 0.62, 3.4, 0, Math.PI * 2); ctx.fill();
+  // click-path preview dots
+  ctx.fillStyle = 'rgba(255,240,190,0.85)';
+  for (const c of state.player.path.slice(0, 40)) {
+    ctx.beginPath(); ctx.arc(x0 + (c.x + 0.5) * cell, y0 + (c.y + 0.5) * cell, 2.6, 0, Math.PI * 2); ctx.fill();
+  }
+}
+function drawGate(state, geom) {
+  const { cell, x0, y0 } = geom;
+  const ex = x0 + (state.exit.x + 0.5) * cell, ey = y0 + (state.exit.y + 0.5) * cell;
+  const open = orbsHeld(state) >= 3;
+  const w = cell * 0.78, h = cell * 0.92;
+  // glow + door
+  ctx.fillStyle = open ? 'rgba(255,210,63,0.35)' : 'rgba(90,110,160,0.30)';
+  ctx.beginPath(); ctx.arc(ex, ey, cell * 0.72, 0, Math.PI * 2); ctx.fill();
+  const dg = ctx.createLinearGradient(0, ey - h / 2, 0, ey + h / 2);
+  if (open) { dg.addColorStop(0, '#ffe9a8'); dg.addColorStop(1, '#ffb84d'); }
+  else { dg.addColorStop(0, '#3d4a73'); dg.addColorStop(1, '#232c4d'); }
+  ctx.fillStyle = dg;
+  ctx.beginPath();
+  ctx.moveTo(ex - w / 2, ey + h / 2); ctx.lineTo(ex - w / 2, ey - h * 0.08);
+  ctx.arc(ex, ey - h * 0.08, w / 2, Math.PI, 0); ctx.lineTo(ex + w / 2, ey + h / 2); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = '#c9973f'; ctx.lineWidth = Math.max(2.5, cell * 0.09); ctx.stroke();
+  ctx.strokeStyle = 'rgba(90,60,20,0.55)'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(ex, ey - h * 0.5); ctx.lineTo(ex, ey + h / 2); ctx.stroke();
+  if (!open) { // padlock
+    ctx.fillStyle = '#e8b93c'; rr(ex - cell * 0.14, ey - cell * 0.02, cell * 0.28, cell * 0.24, 3); ctx.fill();
+    ctx.strokeStyle = '#e8b93c'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(ex, ey - cell * 0.02, cell * 0.11, Math.PI, 0); ctx.stroke();
+    ctx.fillStyle = '#5a3c14'; ctx.beginPath(); ctx.arc(ex, ey + cell * 0.10, 2.6, 0, Math.PI * 2); ctx.fill();
+  } else { // star of light
+    ctx.fillStyle = '#fff7d6';
+    ctx.beginPath();
+    for (let i = 0; i < 8; i++) {
+      const a = i * Math.PI / 4, r = i % 2 ? cell * 0.08 : cell * 0.20;
+      const px = ex + Math.cos(a) * r, py = ey + Math.sin(a) * r;
+      i ? ctx.lineTo(px, py) : ctx.moveTo(px, py);
+    }
+    ctx.closePath(); ctx.fill();
+  }
+  text('EXIT', ex, ey + h / 2 + 11, 11, open ? '#ffd23f' : '#aebbe0', 'center', '800');
+}
+function drawOrb(state, geom, orb) {
+  const { cell, x0, y0 } = geom;
+  const bob = Math.sin(state.now * 2.4 + orb.cell.x) * cell * 0.06;
+  const cx = x0 + (orb.cell.x + 0.5) * cell, cy = y0 + (orb.cell.y + 0.5) * cell + bob;
+  const R = cell * 0.30;
+  ctx.fillStyle = orb.color + '44'; ctx.beginPath(); ctx.arc(cx, cy, R * 1.9, 0, Math.PI * 2); ctx.fill();
+  const g = ctx.createRadialGradient(cx - R * 0.35, cy - R * 0.35, R * 0.1, cx, cy, R);
+  g.addColorStop(0, '#ffffff'); g.addColorStop(0.45, orb.color); g.addColorStop(1, orb.color);
+  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(cx, cy, R, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.85)'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.ellipse(cx, cy, R * 1.45, R * 0.55, -0.5 + Math.sin(state.now * 1.8) * 0.15, 0, Math.PI * 2); ctx.stroke();
+  ctx.fillStyle = 'rgba(0,0,0,0.30)'; ctx.beginPath(); ctx.ellipse(cx, cy - bob + cell * 0.34, R * 0.8, R * 0.28, 0, 0, Math.PI * 2); ctx.fill();
+}
+function drawWisp(state, geom, w) {
+  const { cell, x0, y0 } = geom;
+  const cx = x0 + w.x * cell, cy = y0 + w.y * cell + Math.sin(state.now * 3 + w.phase) * cell * 0.07;
+  const R = cell * 0.34;
+  ctx.fillStyle = 'rgba(150,110,255,0.30)'; ctx.beginPath(); ctx.arc(cx, cy, R * 1.8, 0, Math.PI * 2); ctx.fill();
+  const g = ctx.createRadialGradient(cx, cy - R * 0.3, R * 0.1, cx, cy, R * 1.15);
+  g.addColorStop(0, '#e6dcff'); g.addColorStop(0.6, '#9a76f0'); g.addColorStop(1, 'rgba(110,70,220,0.15)');
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.arc(cx, cy, R, Math.PI * 0.95, Math.PI * 2.05);
+  for (let i = 0; i <= 4; i++) { // wavy ghost hem
+    const px = cx + R - (i / 4) * R * 2;
+    ctx.quadraticCurveTo(px - R * 0.25, cy + R * (i % 2 ? 1.35 : 0.95), px - R * 0.5, cy + R * 1.1);
+  }
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#2a1a55';
+  ctx.beginPath(); ctx.arc(cx - R * 0.34, cy - R * 0.12, R * 0.13, 0, Math.PI * 2); ctx.arc(cx + R * 0.34, cy - R * 0.12, R * 0.13, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(cx, cy + R * 0.30, R * 0.16, R * 0.22, 0, 0, Math.PI * 2); ctx.fill();
+}
+function drawFox(state, geom) {
+  const { cell, x0, y0 } = geom;
+  const p = state.player;
+  const cx = x0 + p.x * cell, cy = y0 + p.y * cell;
+  const s = cell / 41; // sprite scale
+  const bob = p.moving ? Math.abs(Math.sin(p.trot)) * 2.2 * s : Math.sin(state.now * 2) * 0.8 * s;
+  const blink = state.invuln > 0 && Math.floor(state.now * 10) % 2 === 0;
+  ctx.save();
+  ctx.translate(cx, cy - bob);
+  if (blink) ctx.globalAlpha = 0.45;
+  ctx.fillStyle = 'rgba(0,0,0,0.35)';
+  ctx.beginPath(); ctx.ellipse(0, 15 * s + bob, 15 * s, 4.5 * s, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.scale(p.face, 1);
+  // big tail, cream tip
+  const wag = Math.sin(state.now * (p.moving ? 10 : 3)) * 0.12;
+  ctx.save(); ctx.translate(-11 * s, 4 * s); ctx.rotate(-0.7 + wag);
+  ctx.fillStyle = '#e8762c'; ctx.beginPath(); ctx.ellipse(-9 * s, 0, 13 * s, 6.5 * s, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#fff3e2'; ctx.beginPath(); ctx.ellipse(-18 * s, 0, 6 * s, 5 * s, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+  // legs
+  ctx.fillStyle = '#c75a1e';
+  const lp = p.moving ? Math.sin(p.trot) * 4 * s : 0;
+  rr(-10 * s + lp, 8 * s, 5 * s, 8 * s, 2 * s); ctx.fill();
+  rr(6 * s - lp, 8 * s, 5 * s, 8 * s, 2 * s); ctx.fill();
+  // body
+  const bg = ctx.createLinearGradient(0, -12 * s, 0, 14 * s);
+  bg.addColorStop(0, '#f58a3c'); bg.addColorStop(1, '#dd6c22');
+  ctx.fillStyle = bg; ctx.beginPath(); ctx.ellipse(0, 2 * s, 14 * s, 11 * s, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#fff3e2'; ctx.beginPath(); ctx.ellipse(3 * s, 7 * s, 8 * s, 6 * s, 0, 0, Math.PI * 2); ctx.fill();
+  // head + ears
+  ctx.fillStyle = '#e8762c';
+  for (const ex of [-8, 5]) {
+    ctx.beginPath(); ctx.moveTo(ex * s, -14 * s); ctx.lineTo((ex + 3) * s, -26 * s); ctx.lineTo((ex + 8) * s, -14 * s); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#7a3a14';
+    ctx.beginPath(); ctx.moveTo((ex + 2.4) * s, -16 * s); ctx.lineTo((ex + 3.4) * s, -22 * s); ctx.lineTo((ex + 5.6) * s, -16 * s); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#e8762c';
+  }
+  ctx.beginPath(); ctx.arc(2 * s, -9 * s, 11 * s, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#fff3e2'; ctx.beginPath(); ctx.ellipse(7 * s, -4 * s, 7 * s, 5 * s, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#33241a';
+  ctx.beginPath(); ctx.arc(13 * s, -6 * s, 2 * s, 0, Math.PI * 2); ctx.fill();      // nose
+  ctx.beginPath(); ctx.arc(5 * s, -11 * s, 1.9 * s, 0, Math.PI * 2); ctx.fill();     // eye
+  ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(5.7 * s, -11.7 * s, 0.7 * s, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = 'rgba(255,140,150,0.55)'; ctx.beginPath(); ctx.arc(1 * s, -5 * s, 2.6 * s, 0, Math.PI * 2); ctx.fill();
+  // lantern on a stick, held ahead
+  const lx = 19 * s, ly = 2 * s + Math.sin(state.now * 3.2) * 1.2 * s;
+  ctx.strokeStyle = '#8a6238'; ctx.lineWidth = 2.4 * s;
+  ctx.beginPath(); ctx.moveTo(9 * s, 4 * s); ctx.lineTo(lx, ly - 7 * s); ctx.stroke();
+  ctx.fillStyle = 'rgba(255,196,84,0.40)'; ctx.beginPath(); ctx.arc(lx, ly, 13 * s, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#5a3c14'; rr(lx - 4.5 * s, ly - 7 * s, 9 * s, 3 * s, 1.5 * s); ctx.fill();
+  ctx.fillStyle = '#ffd98a'; rr(lx - 4 * s, ly - 4 * s, 8 * s, 9 * s, 2 * s); ctx.fill();
+  ctx.fillStyle = '#fff6da'; ctx.beginPath(); ctx.arc(lx, ly + 0.5 * s, 2.4 * s, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#5a3c14'; rr(lx - 4.5 * s, ly + 5 * s, 9 * s, 3 * s, 1.5 * s); ctx.fill();
+  ctx.restore();
+}
+function panelBox(x, y, w, h, fill = 'rgba(24,29,58,0.92)') {
+  ctx.save();
+  ctx.shadowColor = 'rgba(0,0,0,0.45)'; ctx.shadowBlur = 16; ctx.shadowOffsetY = 5;
+  ctx.fillStyle = fill; rr(x, y, w, h, 16); ctx.fill();
+  ctx.restore();
+  ctx.strokeStyle = 'rgba(255,214,140,0.35)'; ctx.lineWidth = 1.5; rr(x, y, w, h, 16); ctx.stroke();
+}
+/* The garden map: only explored ground is inked in — it fills as you go. */
+function drawMap(state, x, y, w, h) {
+  const { maze } = state;
+  const cell = Math.min(w / maze.cols, h / maze.rows);
+  const mx = x + (w - maze.cols * cell) / 2, my = y + (h - maze.rows * cell) / 2;
+  ctx.fillStyle = '#141a38'; rr(mx - 5, my - 5, maze.cols * cell + 10, maze.rows * cell + 10, 10); ctx.fill();
+  for (const c of maze.cells) {
+    const px = mx + c.x * cell, py = my + c.y * cell;
+    if (state.visited.has(c.y * maze.cols + c.x)) {
+      ctx.fillStyle = (c.x + c.y) % 2 ? '#3d7a5c' : '#356e51';
+      ctx.fillRect(px, py, cell, cell);
+    } else {
+      ctx.fillStyle = 'rgba(255,255,255,0.05)';
+      ctx.beginPath(); ctx.arc(px + cell / 2, py + cell / 2, Math.max(1, cell * 0.07), 0, Math.PI * 2); ctx.fill();
+    }
+  }
+  ctx.strokeStyle = '#122e21'; ctx.lineWidth = Math.max(1.4, cell * 0.20); ctx.lineCap = 'round';
+  ctx.beginPath();
+  for (const c of maze.cells) {
+    if (!state.visited.has(c.y * maze.cols + c.x)) continue;
+    const px = mx + c.x * cell, py = my + c.y * cell;
+    if (c.walls[0]) { ctx.moveTo(px, py); ctx.lineTo(px + cell, py); }
+    if (c.walls[3]) { ctx.moveTo(px, py); ctx.lineTo(px, py + cell); }
+    if (c.y === maze.rows - 1 && c.walls[2]) { ctx.moveTo(px, py + cell); ctx.lineTo(px + cell, py + cell); }
+    if (c.x === maze.cols - 1 && c.walls[1]) { ctx.moveTo(px + cell, py); ctx.lineTo(px + cell, py + cell); }
+  }
+  ctx.stroke();
+  // markers: exit flag always inked (the way out is marked), orbs when found
+  const ex = mx + (state.exit.x + 0.5) * cell, ey = my + (state.exit.y + 0.5) * cell;
+  ctx.strokeStyle = 'rgba(255,210,63,0.65)'; ctx.lineWidth = 1.6; ctx.setLineDash([4, 3]);
+  ctx.beginPath(); ctx.arc(ex, ey, Math.max(7, cell * 0.62), 0, Math.PI * 2); ctx.stroke(); ctx.setLineDash([]);
+  ctx.strokeStyle = '#ffd23f'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(ex - cell * 0.2, ey + cell * 0.42); ctx.lineTo(ex - cell * 0.2, ey - cell * 0.45); ctx.stroke();
+  ctx.fillStyle = orbsHeld(state) >= 3 ? '#ffd23f' : '#ff9d5c';
+  ctx.beginPath(); ctx.moveTo(ex - cell * 0.2, ey - cell * 0.45); ctx.lineTo(ex + cell * 0.42, ey - cell * 0.28); ctx.lineTo(ex - cell * 0.2, ey - cell * 0.10); ctx.closePath(); ctx.fill();
+  for (const orb of state.orbs) {
+    if (orb.taken) continue;
+    if (!state.visited.has(orb.cell.y * maze.cols + orb.cell.x)) continue;
+    ctx.fillStyle = orb.color;
+    ctx.beginPath(); ctx.arc(mx + (orb.cell.x + 0.5) * cell, my + (orb.cell.y + 0.5) * cell, Math.max(2.6, cell * 0.24), 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.2; ctx.stroke();
+  }
+  const p = state.player;
+  ctx.fillStyle = '#f58a3c';
+  ctx.beginPath(); ctx.arc(mx + p.x * cell, my + p.y * cell, Math.max(3.4, cell * 0.32), 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.stroke();
+}
+function drawHUD(state, best) {
+  panelBox(16, 12, 1248, 74);
+  // lantern mark + title
+  ctx.fillStyle = 'rgba(255,196,84,0.35)'; ctx.beginPath(); ctx.arc(52, 49, 20, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#ffd98a'; rr(45, 38, 14, 20, 4); ctx.fill();
+  ctx.fillStyle = '#5a3c14'; rr(44, 34, 16, 5, 2); ctx.fill(); rr(44, 58, 16, 5, 2); ctx.fill();
+  text('Emberwick', 82, 40, 27, '#ffe9bb');
+  text(`Level ${state.level} · hedge maze`, 82, 66, 14, '#aebbe0', 'left', '600');
+  const stat = (label, value, x, color = '#ffffff') => {
+    text(label, x, 34, 12, '#93a3cf', 'left', '700');
+    text(value, x, 60, 26, color);
+  };
+  stat('TIME', fmtTime(state.time), 330, '#ffd98a');
+  stat('STEPS', String(state.steps), 470);
+  stat('EXPLORED', exploredPct(state) + '%', 590);
+  stat('SCORE', String(state.winStats ? state.totalScore : state.totalScore + orbsHeld(state) * 250), 740);
+  // orb pips
+  text('EMBER ORBS', 880, 34, 12, '#93a3cf', 'left', '700');
+  state.orbs.forEach((orb, i) => {
+    const cx = 898 + i * 42, cy = 60;
+    if (orb.taken) {
+      ctx.fillStyle = orb.color + '55'; ctx.beginPath(); ctx.arc(cx, cy, 15, 0, Math.PI * 2); ctx.fill();
+      const g = ctx.createRadialGradient(cx - 4, cy - 4, 2, cx, cy, 11);
+      g.addColorStop(0, '#fff'); g.addColorStop(1, orb.color);
+      ctx.fillStyle = g; ctx.beginPath(); ctx.arc(cx, cy, 11, 0, Math.PI * 2); ctx.fill();
+    } else {
+      ctx.strokeStyle = orb.color; ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.arc(cx, cy, 10, 0, Math.PI * 2); ctx.stroke();
+      ctx.fillStyle = 'rgba(255,255,255,0.14)'; ctx.beginPath(); ctx.arc(cx, cy, 10, 0, Math.PI * 2); ctx.fill();
+    }
+  });
+  text(`${orbsHeld(state)}/3`, 1030, 60, 22, '#ffffff');
+  text(best ? `Best Lv${state.level}: ${fmtTime(best)}` : `Best Lv${state.level}: —`, 1244, 40, 15, '#aebbe0', 'right', '600');
+  text(state.muted ? 'Muted (M)' : 'Sound on (M)', 1244, 66, 13, '#7787b5', 'right', '600');
+}
+function drawRail(state) {
+  panelBox(PANEL.x, PANEL.y, PANEL.w, PANEL.h);
+  const x = PANEL.x + 22;
+  text('Garden Map', x, PANEL.y + 30, 22, '#ffe9bb');
+  text(`${exploredPct(state)}% explored — it fills as you roam`, x, PANEL.y + 56, 13.5, '#aebbe0', 'left', '600');
+  drawMap(state, PANEL.x + 18, PANEL.y + 72, PANEL.w - 36, 238);
+  // explored bar
+  const by = PANEL.y + 326;
+  ctx.fillStyle = 'rgba(255,255,255,0.12)'; rr(x, by, PANEL.w - 44, 10, 5); ctx.fill();
+  const eg = ctx.createLinearGradient(x, 0, x + PANEL.w - 44, 0);
+  eg.addColorStop(0, '#4dd8e6'); eg.addColorStop(1, '#ffd23f');
+  ctx.fillStyle = eg; rr(x, by, (PANEL.w - 44) * exploredPct(state) / 100, 10, 5); ctx.fill();
+  // objective
+  let oy = by + 40;
+  text('Objective', x, oy, 17, '#ffe9bb'); oy += 26;
+  const held = orbsHeld(state);
+  const lines = held >= 3
+    ? ['The gate is unsealed — follow', 'the golden beacon and escape!']
+    : [`Gather ${3 - held} more ember orb${3 - held === 1 ? '' : 's'} to`, 'unseal the exit gate. Wisps', 'cost +5 seconds a touch.'];
+  for (const ln of lines) { text(ln, x, oy, 14.5, '#dfe6ff', 'left', '500'); oy += 21; }
+  oy += 8;
+  text('Controls', x, oy, 17, '#ffe9bb'); oy += 26;
+  const controls = [
+    'WASD / arrows — move · Shift — sprint',
+    'Click a corridor — fox pathfinds there',
+    'Tab — big map (clock pauses) · P — pause',
+    'R — restart level · M — mute',
+  ];
+  for (const ln of controls) { text(ln, x, oy, 13.5, '#aebbe0', 'left', '500'); oy += 21; }
+}
+function drawBigMap(state) {
+  ctx.fillStyle = 'rgba(8,10,28,0.72)'; ctx.fillRect(0, 0, 1280, 720);
+  panelBox(190, 78, 900, 564, 'rgba(22,27,56,0.98)');
+  text('Garden Map', 640, 120, 34, '#ffe9bb', 'center');
+  text(`${exploredPct(state)}% explored · ${fmtTime(state.time)} · ${state.steps} steps · orbs ${orbsHeld(state)}/3 — the clock is paused`, 640, 154, 16, '#aebbe0', 'center', '600');
+  drawMap(state, 290, 172, 700, 396);
+  // legend
+  const ly = 592;
+  ctx.fillStyle = '#f58a3c'; ctx.beginPath(); ctx.arc(330, ly, 7, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.stroke();
+  text('You', 346, ly, 15, '#dfe6ff');
+  ctx.fillStyle = '#ff9d5c';
+  ctx.beginPath(); ctx.moveTo(430, ly - 9); ctx.lineTo(452, ly - 3); ctx.lineTo(430, ly + 3); ctx.closePath(); ctx.fill();
+  text('Exit gate', 460, ly, 15, '#dfe6ff');
+  ORB_COLORS.forEach((c, i) => { ctx.fillStyle = c; ctx.beginPath(); ctx.arc(580 + i * 22, ly, 6, 0, Math.PI * 2); ctx.fill(); });
+  text('Ember orbs (once spotted)', 656, ly, 15, '#dfe6ff');
+  text('Tab / click to close', 640, 620, 14, '#7787b5', 'center', '600');
+}
+let buttons = [];
+function drawButton(id, x, y, w, h, label) {
+  const g = ctx.createLinearGradient(0, y, 0, y + h);
+  g.addColorStop(0, '#ffb84d'); g.addColorStop(1, '#f08a2c');
+  ctx.save(); ctx.shadowColor = 'rgba(0,0,0,0.4)'; ctx.shadowBlur = 12; ctx.shadowOffsetY = 4;
+  ctx.fillStyle = g; rr(x, y, w, h, h / 2); ctx.fill(); ctx.restore();
+  ctx.strokeStyle = '#ffe1a8'; ctx.lineWidth = 2; rr(x, y, w, h, h / 2); ctx.stroke();
+  text(label, x + w / 2, y + h / 2 + 1, 21, '#4a2a08', 'center', '800');
+  buttons.push({ id, x, y, w, h });
+}
+function drawOverlay(state, screen, best) {
+  if (screen === SCREEN.TITLE) {
+    ctx.fillStyle = 'rgba(10,12,34,0.42)'; ctx.fillRect(0, 0, 1280, 720);
+    panelBox(155, 138, 580, 452, 'rgba(22,27,56,0.94)');
+    text('EMBERWICK', 445, 212, 56, '#ffd98a', 'center', '800');
+    text('a lantern-fox maze', 445, 256, 21, '#aebbe0', 'center', '600');
+    const lines = [
+      'Night has settled on the hedge garden.',
+      'Gather the 3 ember orbs to unseal the exit gate,',
+      'fill in your garden map as you roam, and dodge',
+      'the wisps — every touch costs +5 seconds.',
+      'Each run is timed, every step counted.',
+    ];
+    lines.forEach((ln, i) => text(ln, 445, 302 + i * 27, 17, '#dfe6ff', 'center', '500'));
+    text('WASD / arrows or click to move · Shift sprint · Tab map · P pause', 445, 446, 14, '#93a3cf', 'center', '600');
+    text('Press Space, or click the button, to begin', 445, 468, 13, '#7787b5', 'center', '600');
+    drawButton('start', 305, 482, 280, 58, 'Start exploring');
+    if (best) text(`Best Level 1 escape: ${fmtTime(best)}`, 445, 566, 14, '#7787b5', 'center', '600');
+  } else if (screen === SCREEN.PAUSED) {
+    ctx.fillStyle = 'rgba(10,12,34,0.55)'; ctx.fillRect(0, 0, 1280, 720);
+    panelBox(440, 230, 400, 260, 'rgba(22,27,56,0.96)');
+    text('Paused', 640, 292, 42, '#ffe9bb', 'center', '800');
+    text(`${fmtTime(state.time)} · ${state.steps} steps · orbs ${orbsHeld(state)}/3`, 640, 340, 17, '#aebbe0', 'center', '600');
+    drawButton('resume', 520, 372, 240, 54, 'Keep exploring');
+    text('P / Space to resume · R restart', 640, 458, 14, '#7787b5', 'center', '600');
+  } else if (screen === SCREEN.WIN && state.winStats) {
+    const ws = state.winStats;
+    ctx.fillStyle = 'rgba(10,12,34,0.45)'; ctx.fillRect(0, 0, 1280, 720);
+    panelBox(175, 128, 540, 470, 'rgba(22,27,56,0.95)');
+    text('You escaped!', 445, 192, 48, '#ffd98a', 'center', '800');
+    text(`Level ${state.level} complete — the garden lets you go`, 445, 232, 16.5, '#aebbe0', 'center', '600');
+    // stars by speed
+    const stars = ws.time < 60 ? 3 : ws.time < 115 ? 2 : 1;
+    for (let i = 0; i < 3; i++) {
+      const cx = 385 + i * 60, cy = 282, R = i === 1 ? 24 : 19;
+      ctx.fillStyle = i < stars ? '#ffd23f' : 'rgba(255,255,255,0.18)';
+      ctx.beginPath();
+      for (let k = 0; k < 10; k++) {
+        const a = -Math.PI / 2 + k * Math.PI / 5, r = k % 2 ? R * 0.45 : R;
+        const px = cx + Math.cos(a) * r, py = cy + Math.sin(a) * r;
+        k ? ctx.lineTo(px, py) : ctx.moveTo(px, py);
+      }
+      ctx.closePath(); ctx.fill();
+    }
+    const rows = [
+      ['Escape time', fmtTime(ws.time)],
+      ['Steps taken', String(ws.steps)],
+      ['Garden explored', ws.explored + '%'],
+      ['Wisp singes', String(ws.penalties)],
+      ['Level score', String(ws.score)],
+      ['Total score', String(state.totalScore)],
+    ];
+    rows.forEach(([k, v], i) => {
+      const y = 336 + i * 34;
+      text(k, 265, y, 17, '#aebbe0', 'left', '600');
+      text(v, 625, y, 19, i >= 4 ? '#ffd98a' : '#ffffff', 'right', '800');
+    });
+    drawButton('next', 295, 530, 300, 56, `Level ${state.level + 1} — deeper hedges`);
+  }
+}
+function draw(state, screen, best) {
+  buttons = [];
+  drawBackground(state);
+  const geom = mazeGeom(state);
+  drawMaze(state, geom, screen === SCREEN.TITLE ? 0.45 : 1);
+  drawHUD(state, best);
+  drawRail(state);
+  if (state.bigMap && screen === SCREEN.PLAY) drawBigMap(state);
+  if (state.toast && state.now < state.toastUntil && screen === SCREEN.PLAY && !state.bigMap) {
+    ctx.font = `600 16px ${FONT}`;
+    const w = Math.min(760, ctx.measureText(state.toast).width + 44);
+    ctx.fillStyle = 'rgba(16,20,46,0.92)'; rr(445 - w / 2, 650, w, 38, 19); ctx.fill();
+    ctx.strokeStyle = 'rgba(255,214,140,0.5)'; ctx.lineWidth = 1.5; rr(445 - w / 2, 650, w, 38, 19); ctx.stroke();
+    text(state.toast, 445, 670, 16, '#ffe9bb', 'center', '600');
+  }
+  drawOverlay(state, screen, best);
+}
+
+/* ---------------- input, loop, staged shots, boot ------------------------- */
+const params = new URLSearchParams(window.location.search);
+const shotParam = params.get('shot') || (typeof window.MAKEFUN_SHOT === 'string' ? window.MAKEFUN_SHOT : null);
+const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
+const seed = Number.isInteger(seedParam) ? seedParam : 1;
+const BEST_KEY = 'emberwick.best.';
+function readBest(level) { try { const v = Number.parseFloat(window.localStorage.getItem(BEST_KEY + level) ?? ''); return Number.isFinite(v) && v > 0 ? v : 0; } catch { return 0; } }
+function saveBest(level, t) { try { window.localStorage.setItem(BEST_KEY + level, String(t)); } catch { /* private mode */ } }
+
+function runGame() {
+  let state = createLevel(seed, 1, 0);
+  let screen = SCREEN.TITLE;
+  let best = readBest(1);
+  const keys = new Set();
+  function startLevel(level, total) {
+    const muted = state.muted;
+    state = createLevel(seed, level, total);
+    state.muted = muted;
+    best = readBest(level);
+    screen = SCREEN.PLAY;
+    statusEl.textContent = `Level ${level}. Gather 3 ember orbs, then reach the exit gate.`;
+  }
+  function confirm() {
+    audioArmed = true;
+    if (screen === SCREEN.TITLE) startLevel(1, 0);
+    else if (screen === SCREEN.WIN) startLevel(state.level + 1, state.totalScore);
+    else if (screen === SCREEN.PAUSED) screen = SCREEN.PLAY;
+  }
+  window.addEventListener('keydown', (e) => {
+    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' ', 'Tab'].includes(e.key)) e.preventDefault();
+    audioArmed = true;
+    keys.add(e.key.toLowerCase());
+    const k = e.key.toLowerCase();
+    if (e.key === ' ' || e.key === 'Enter') confirm();
+    else if (k === 'p' || e.key === 'Escape') {
+      if (screen === SCREEN.PLAY) screen = SCREEN.PAUSED;
+      else if (screen === SCREEN.PAUSED) screen = SCREEN.PLAY;
+    } else if (k === 'r' && (screen === SCREEN.PLAY || screen === SCREEN.PAUSED)) startLevel(state.level, state.totalScore - (state.winStats ? state.winStats.score : 0));
+    else if (k === 'm') { state.muted = !state.muted; say(state, state.muted ? 'Sound muted' : 'Sound on'); }
+    else if (e.key === 'Tab' || k === 'g') { if (screen === SCREEN.PLAY) state.bigMap = !state.bigMap; }
+    else if (['w', 'a', 's', 'd', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(k)) state.player.path = [];
+  });
+  window.addEventListener('keyup', (e) => keys.delete(e.key.toLowerCase()));
+  canvas.addEventListener('click', (e) => {
+    audioArmed = true;
+    const r = canvas.getBoundingClientRect();
+    const x = (e.clientX - r.left) * FIELD.width / r.width;
+    const y = (e.clientY - r.top) * FIELD.height / r.height;
+    for (const b of buttons) if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) { confirm(); return; }
+    if (screen !== SCREEN.PLAY) { confirm(); return; }
+    if (state.bigMap) { state.bigMap = false; return; }
+    if (x >= PANEL.x && y >= PANEL.y && y <= PANEL.y + 330) { state.bigMap = true; return; }
+    const geom = mazeGeom(state);
+    const cx = Math.floor((x - geom.x0) / geom.cell), cy = Math.floor((y - geom.y0) / geom.cell);
+    const cell = state.maze.at(cx, cy);
+    if (cell) {
+      const n = walkTo(state, cell);
+      if (n > 0 && !state.muted) blip(660, 0.07, 'triangle', 0.035);
+    }
+  });
+  function heldDir() {
+    if (keys.has('a') || keys.has('arrowleft')) return { dx: -1, dy: 0 };
+    if (keys.has('d') || keys.has('arrowright')) return { dx: 1, dy: 0 };
+    if (keys.has('w') || keys.has('arrowup')) return { dx: 0, dy: -1 };
+    if (keys.has('s') || keys.has('arrowdown')) return { dx: 0, dy: 1 };
+    return null;
+  }
+  let accumulator = 0, last = performance.now();
+  function frame(now) {
+    requestAnimationFrame(frame);
+    accumulator += Math.min((now - last) / 1000, 0.25);
+    last = now;
+    if (screen === SCREEN.PLAY) {
+      while (accumulator >= STEP) {
+        stepWorld(state, STEP, heldDir(), keys.has('shift'));
+        accumulator -= STEP;
+        if (state.winStats) {
+          screen = SCREEN.WIN;
+          if (!best || state.winStats.time < best) { best = state.winStats.time; saveBest(state.level, best); }
+          statusEl.textContent = `Escaped in ${fmtTime(state.winStats.time)} with ${state.winStats.steps} steps.`;
+          break;
+        }
+      }
+    } else {
+      accumulator = 0;
+      state.now += STEP; // fireflies + lantern keep breathing behind overlays
+      for (const pt of state.particles) { pt.t += STEP; pt.x += pt.vx * STEP; pt.y += pt.vy * STEP; pt.vy += 2.4 * STEP; }
+      state.particles = state.particles.filter(pt => pt.t < pt.life);
+    }
+    draw(state, screen, best);
+  }
+  statusEl.textContent = 'Emberwick. Press Space or click Start exploring.';
+  requestAnimationFrame(frame);
+  // Exposed for the real-play sanity check (read-only peek at live state).
+  window.__emberwick = () => ({ screen, level: state.level, steps: state.steps, time: state.time, orbs: orbsHeld(state), explored: exploredPct(state), cx: state.player.cx, cy: state.player.cy });
+}
+
+/* Scripted staging: walks the fox through the real rules (BFS path + stepWorld)
+   so every screenshot is a frame the game itself produces. */
+function stageWalk(state, cell, maxSteps = 4000) {
+  walkTo(state, cell);
+  let guard = 0;
+  while ((state.player.target || state.player.path.length) && !state.winStats && guard++ < maxSteps * 12) {
+    stepWorld(state, STEP, null, false);
+  }
+}
+function stageShot(name) {
+  const state = createLevel(seed, 1, 0);
+  if (name === 'start') {
+    // Fresh run: fox at the burrow, title over the moonlit maze.
+    return { state, screen: SCREEN.TITLE, best: 0 };
+  }
+  if (name === 'play') {
+    // Fetch the first orb for real, then head deep toward the second.
+    stageWalk(state, state.orbs[0].cell);
+    const path = pathTo(state.maze, state.maze.at(state.player.cx, state.player.cy), state.orbs[1].cell);
+    if (path.length > 6) stageWalk(state, path[Math.floor(path.length * 0.55)]);
+    // Bring one wisp into lantern range so the danger is visible.
+    const near = pathTo(state.maze, state.maze.at(state.player.cx, state.player.cy), state.exit);
+    const spot = near[Math.min(4, near.length - 1)];
+    if (spot && state.wisps[0]) {
+      const w = state.wisps[0];
+      w.cx = spot.x; w.cy = spot.y; w.x = spot.x + 0.5; w.y = spot.y + 0.5; w.target = null; w.prev = null;
+    }
+    say(state, `${state.orbs[0].name} orb gathered (1/3) — two to go`);
+    return { state, screen: SCREEN.PLAY, best: 0 };
+  }
+  if (name === 'map') {
+    // Gather the orbs, then roam greedily to the nearest unexplored ground
+    // until the map is inked (the gate itself is left for the escape).
+    for (const orb of state.orbs) stageWalk(state, orb.cell);
+    let guard = 0;
+    while (exploredPct(state) < 88 && guard++ < 260 && !state.winStats) {
+      const from = state.maze.at(state.player.cx, state.player.cy);
+      const { dist } = bfs(state.maze, from);
+      let target = null, bd = Infinity;
+      for (const c of state.maze.cells) {
+        if (c === state.exit || state.visited.has(c.y * state.maze.cols + c.x)) continue;
+        const d = dist.get(c);
+        if (d !== undefined && d < bd) { bd = d; target = c; }
+      }
+      if (!target) break;
+      stageWalk(state, target);
+    }
+    state.bigMap = true;
+    return { state, screen: SCREEN.PLAY, best: 0 };
+  }
+  // end: collect every orb, then escape through the gate — a real win.
+  for (const orb of state.orbs) stageWalk(state, orb.cell);
+  stageWalk(state, state.exit);
+  return { state, screen: SCREEN.WIN, best: state.winStats ? state.winStats.time : 0 };
+}
+function runShot(name) {
+  const scene = stageShot(name);
+  let painted = 0;
+  function paint() {
+    draw(scene.state, scene.screen, scene.best);
+    painted += 1;
+    if (painted < 2) requestAnimationFrame(paint);
+    else window.__shotReady = true;
+  }
+  requestAnimationFrame(paint);
+}
+
+fitCanvas();
+window.addEventListener('resize', fitCanvas);
+if (shotParam) runShot(shotParam);
+else runGame();
+</script>
+</body>
+</html>
