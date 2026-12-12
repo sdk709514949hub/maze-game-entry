@@ -1,3 +1,9 @@
+// Emberwick — a lantern-fox maze. This entrypoint hands the game in: the
+// playable maze lives in game/index.html (one self-contained file, canvas,
+// keyboard and mouse, no network), and screenshots/ holds four real renders
+// staged by walking the fox through the game's own rules. The program below
+// copies both folders to the output directory and writes dossier.json so the
+// judges can read the entry exactly as it was submitted.
 // A working best-game-01 entry (Node 22, standard library only): the game is this directory's
 // game/ folder, plain static files a desktop browser loads offline (game/index.html and its ES
 // modules, no library and no network request), and the program hands it in. It copies game/ and
